@@ -19,18 +19,11 @@ It installs Node.js if needed, downloads the newest bot to `%USERPROFILE%\LeadCl
 7. `npm start` and leave it running.
 
 ## Using it
-The bot posts a panel in Bot Control with two rows of buttons, one for each lead channel:
+The bot posts two small panels in Bot Control, each with its own **On** and **Off**:
+- **Opt-in 1** (watching #optin-leads-1)
+- **Opt-in 2** (watching #optin-leads-2)
 
-| Opt-in 1 (#optin-leads-1) | Opt-in 2 (#optin-leads-2) |
-|---|---|
-| **Watch opt-in 1 (1 lead)** | **Watch opt-in 2 (1 lead)** |
-| **Watch opt-in 1 (keep going)** | **Watch opt-in 2 (keep going)** |
-| **Stop opt-in 1** | **Stop opt-in 2** |
-
-- The two channels are separate. Turn on one, the other, or both.
-- **(1 lead)** claims the next lead in that channel with a lowercase `t` as you, then turns only that channel off.
-- **(keep going)** claims every new lead in that channel until you press Stop.
-- Both channels use the same instant reply.
+They are separate: turn on one, the other, or both. **On** claims the next lead in that channel with a lowercase `t` as you, then turns only that channel off. Both use the same instant reply. To keep claiming every lead until Off, type `on 1 all` or `on 2 all`.
 
 Opt-in 2 is set up out of the box as #optin-leads-2. To use a different channel, type `second #channel`. `second off` folds it back into opt-in 1.
 

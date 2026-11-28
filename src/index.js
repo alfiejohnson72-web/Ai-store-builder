@@ -55,11 +55,13 @@ const state = { armed: false, stayOn: false, armedAt: "0", second: null, secondC
 try {
   Object.assign(state, JSON.parse(fs.readFileSync(STATE_FILE, "utf8")));
 } catch {}
-// Opt-in 2 is set up out of the box (unless you typed `second off`).
-if (!state.second && !state.secondCleared && /^[CG][A-Z0-9]+$/.test(OPTIN2_DEFAULT)) {
+// Opt-in 2 always has its own panel: if no opt-in 2 channel is set (even after `unwatch` or `second off`), use #optin-leads-2.
+function ensureSecond() {
+  if (state.second || !/^[CG][A-Z0-9]+$/.test(OPTIN2_DEFAULT)) return;
   state.second = OPTIN2_DEFAULT;
   if (!state.channels.includes(OPTIN2_DEFAULT)) state.channels.push(OPTIN2_DEFAULT);
 }
+ensureSecond();
 function save() {
   try {
     const tmp = STATE_FILE + ".tmp";
@@ -384,7 +386,7 @@ async function claim(event, heardAt = Date.now()) {
     log("Claim failed:", err.message);
     await say(`⚠️ Claim failed in <#${event.channel}>: ${hint(err.message)}. Still ON.`);
   }
-  panel();
+  panel(second ? "2" : "1");
 }
 let corr = -120; // ms; learned shift so the reply LANDS at TARGET_MS
 
@@ -475,23 +477,30 @@ const BUTTONS = {
   on: ["on", "1"], on_keep: ["keep", "1"], off: ["off", "1"],
   on2: ["on", "2"], on2_keep: ["keep", "2"], off2: ["off", "2"],
 };
-function panel() {
-  const btn = (id, text, style) => ({ type: "button", action_id: id, text: { type: "plain_text", text }, style });
-  const one = `*Opt-in 1* (${oneChannels()}): ${laneState(state.armed, state.stayOn)}`;
-  const blocks = [
-    { type: "section", text: { type: "mrkdwn", text: one } },
-    { type: "actions", elements: [btn("on", "Watch opt-in 1 (1 lead)", "primary"), btn("on_keep", "Watch opt-in 1 (keep going)", "primary"), btn("off", "Stop opt-in 1", "danger")] },
-  ];
-  if (state.second) {
-    blocks.push(
-      { type: "section", text: { type: "mrkdwn", text: `*Opt-in 2* (<#${state.second}>): ${laneState(state.armedSecond, state.stayOnSecond)}` } },
-      { type: "actions", elements: [btn("on2", "Watch opt-in 2 (1 lead)", "primary"), btn("on2_keep", "Watch opt-in 2 (keep going)", "primary"), btn("off2", "Stop opt-in 2", "danger")] },
-    );
-  } else {
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: "*Opt-in 2*: not set up. Type `second #optin-leads-2`" } });
-  }
-  return slack("chat.postMessage", SLACK_BOT_TOKEN, { channel: CONTROL_CHANNEL, text: armedText(), blocks })
-    .catch((e) => log("panel failed:", e.message));
+// One simple panel per channel, each with its own On and Off. which: "1", "2" or "both".
+function lanePanel(which) {
+  const two = which === "2";
+  const on = two ? state.armedSecond : state.armed;
+  const keep = two ? state.stayOnSecond : state.stayOn;
+  const name = two ? "Opt-in 2" : "Opt-in 1";
+  const status = on ? `🟢 *${name} ON*: ${keep ? "claiming every new lead until you press Off" : "claiming the next lead"}` : `🔴 *${name} OFF*`;
+  const watching = two ? `<#${state.second}>` : oneChannels();
+  return slack("chat.postMessage", SLACK_BOT_TOKEN, {
+    channel: CONTROL_CHANNEL,
+    text: `${name} ${on ? "ON" : "OFF"}`,
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: `${status}\nWatching: ${watching}` } },
+      { type: "actions", elements: [
+        { type: "button", action_id: two ? "on2" : "on", text: { type: "plain_text", text: "On" }, style: "primary" },
+        { type: "button", action_id: two ? "off2" : "off", text: { type: "plain_text", text: "Off" }, style: "danger" },
+      ] },
+    ],
+  }).catch((e) => log("panel failed:", e.message));
+}
+async function panel(which = "both") {
+  ensureSecond();
+  if (which !== "2") await lanePanel("1");
+  if (which !== "1" && state.second) await lanePanel("2");
 }
 
 // ---------- safety net: while ON, also read the channels directly ----------
@@ -570,7 +579,7 @@ function onMessage(msg, heardAt) {
       const [what, which] = b;
       if (what === "off") disarm(which);
       else { arm(what === "keep", which); warmFastLane(); }
-      panel();
+      panel(which);
       if (what !== "off") warnIfNotReady(`${which === "2" ? "Opt-in 2" : "Opt-in 1"} is ON`).catch((e) => log("readiness failed:", e.message));
     }
   }
