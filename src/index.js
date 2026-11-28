@@ -55,11 +55,13 @@ const state = { armed: false, stayOn: false, armedAt: "0", second: null, secondC
 try {
   Object.assign(state, JSON.parse(fs.readFileSync(STATE_FILE, "utf8")));
 } catch {}
-// Opt-in 2 is set up out of the box (unless you typed `second off`).
-if (!state.second && !state.secondCleared && /^[CG][A-Z0-9]+$/.test(OPTIN2_DEFAULT)) {
+// Opt-in 2 always has its own panel: if no opt-in 2 channel is set (even after `unwatch` or `second off`), use #optin-leads-2.
+function ensureSecond() {
+  if (state.second || !/^[CG][A-Z0-9]+$/.test(OPTIN2_DEFAULT)) return;
   state.second = OPTIN2_DEFAULT;
   if (!state.channels.includes(OPTIN2_DEFAULT)) state.channels.push(OPTIN2_DEFAULT);
 }
+ensureSecond();
 function save() {
   try {
     const tmp = STATE_FILE + ".tmp";
@@ -496,6 +498,7 @@ function lanePanel(which) {
   }).catch((e) => log("panel failed:", e.message));
 }
 async function panel(which = "both") {
+  ensureSecond();
   if (which !== "2") await lanePanel("1");
   if (which !== "1" && state.second) await lanePanel("2");
 }
