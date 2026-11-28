@@ -1,6 +1,7 @@
 // Zero-dependency Slack lead claimer: Socket Mode over WebSocket + Web API over fetch.
 // Press "On (1 lead)" in Bot Control -> claims the next lead with a lowercase "t" (as you), then turns OFF.
 // Press "On (keep going)" -> claims every new lead until you press Off. Replies the instant each lead arrives.
+// Opt-in 1 and opt-in 2 have their own buttons and are switched on and off separately. Both use the same instant reply.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -45,11 +46,20 @@ function startTimers() { for (const [fn, ms] of timerJobs) setInterval(fn, ms); 
 // ---------- state (written atomically so a crash can't corrupt it) ----------
 const STATE_FILE = path.join(__dirname, "..", "state.json");
 const NEVER_REPLY_NAMES = ["Jase Chijioke"]; // built in: never reply to this person, or to alerts naming them
-// Optional second channel (e.g. optin-2): claiming there turns off only that channel; claiming anywhere else turns off both.
-const state = { armed: false, stayOn: false, armedAt: "0", second: null, armedSecond: false, armedSecondAt: "0", leadBotId: null, ignoredUsers: [], ignoredNames: [], channels: CLAIM_CHANNELS.split(",").map((s) => s.trim()).filter(Boolean) };
+// Two independent lanes, each with its own On/Off and mode:
+//   opt-in 1 = every watched channel except the second one (state.armed / state.stayOn)
+//   opt-in 2 = the second channel, e.g. #optin-leads-2   (state.armedSecond / state.stayOnSecond)
+// A claim in one lane never turns the other lane off.
+const OPTIN2_DEFAULT = (process.env.OPTIN2_CHANNEL ?? "C0BH9FPPA7L").trim(); // #optin-leads-2
+const state = { armed: false, stayOn: false, armedAt: "0", second: null, secondCleared: false, armedSecond: false, stayOnSecond: false, armedSecondAt: "0", leadBotId: null, ignoredUsers: [], ignoredNames: [], channels: CLAIM_CHANNELS.split(",").map((s) => s.trim()).filter(Boolean) };
 try {
   Object.assign(state, JSON.parse(fs.readFileSync(STATE_FILE, "utf8")));
 } catch {}
+// Opt-in 2 is set up out of the box (unless you typed `second off`).
+if (!state.second && !state.secondCleared && /^[CG][A-Z0-9]+$/.test(OPTIN2_DEFAULT)) {
+  state.second = OPTIN2_DEFAULT;
+  if (!state.channels.includes(OPTIN2_DEFAULT)) state.channels.push(OPTIN2_DEFAULT);
+}
 function save() {
   try {
     const tmp = STATE_FILE + ".tmp";
@@ -60,31 +70,44 @@ function save() {
   }
 }
 // keep = false: claim ONE lead, then turn OFF. keep = true: stay ON and claim every new lead until Off.
-function arm(keep = false) {
-  state.stayOn = !!keep;
+// which: "1" = opt-in 1 only, "2" = opt-in 2 only, "both" = both lanes.
+function arm(keep = false, which = "both") {
   const now = ((Date.now() + clockOffset) / 1000 - 1).toFixed(6); // Slack's clock, 1s margin
-  if (!state.armed) state.armedAt = now;
-  if (state.second && !state.armedSecond) state.armedSecondAt = now;
-  state.armed = true;
-  state.armedSecond = !!state.second;
+  if (which !== "2") {
+    if (!state.armed) state.armedAt = now;
+    state.armed = true;
+    state.stayOn = !!keep;
+  }
+  if (which !== "1" && state.second) {
+    if (!state.armedSecond) state.armedSecondAt = now;
+    state.armedSecond = true;
+    state.stayOnSecond = !!keep;
+  }
   save();
 }
-function disarm() {
-  state.armed = false;
-  state.armedSecond = false;
+function disarm(which = "both") {
+  if (which !== "2") state.armed = false;
+  if (which !== "1") state.armedSecond = false;
   save();
 }
 const isSecond = (channel) => !!state.second && channel === state.second;
 const armedFor = (channel) => (isSecond(channel) ? state.armedSecond : state.armed);
-// What is armed right now, in words, for Bot Control.
+const anyOn = () => state.armed || state.armedSecond;
+const laneOf = (channel) => (isSecond(channel) ? "Opt-in 2" : "Opt-in 1");
+const laneState = (on, keep) => (on ? (keep ? "🟢 ON (keep going)" : "🟢 ON (next lead)") : "🔴 OFF");
+const oneChannels = () => state.channels.filter((c) => c !== state.second).map((c) => `<#${c}>`).join(", ") || "no channel yet";
+// What is armed right now, in words, for Bot Control (one line per lane).
 function armedText(bold = "") {
-  if (!state.armed) return `🔴 ${bold}OFF${bold}`;
-  if (state.stayOn) return `🟢 ${bold}ON${bold}: claiming every new lead until you press Off`;
-  if (!state.second) return `🟢 ${bold}ON${bold}: claiming the next lead`;
-  const others = state.channels.filter((c) => c !== state.second).map((c) => `<#${c}>`).join(", ") || "your other channels";
-  return `🟢 ${bold}ON${bold}: ${others} ON · <#${state.second}> ${state.armedSecond ? "ON" : "OFF (press On to re-arm it)"}`;
+  const one = `${bold}Opt-in 1${bold} (${oneChannels()}): ${laneState(state.armed, state.stayOn)}`;
+  const two = state.second
+    ? `${bold}Opt-in 2${bold} (<#${state.second}>): ${laneState(state.armedSecond, state.stayOnSecond)}`
+    : `${bold}Opt-in 2${bold}: not set up (type \`second #optin-leads-2\`)`;
+  return `${one}\n${two}`;
 }
-const afterClaim = () => (state.armed ? `Still ON. ${armedText()}` : "Now OFF.");
+const afterClaim = (channel) => {
+  const on = armedFor(channel);
+  return `${laneOf(channel)} is ${on ? "still ON" : "now OFF"}.`;
+};
 
 // ---------- Slack API ----------
 let clockOffset = 0; // Slack's clock minus this PC's clock, in ms
@@ -310,12 +333,12 @@ async function claim(event, heardAt = Date.now()) {
   claimedLeads.add(key);
   if (claimedLeads.size > 200) claimedLeads.delete(claimedLeads.values().next().value);
   state.claimed = [...claimedLeads].slice(-50); // saved to disk with the claim
-  // Stay-on mode: nothing turns off. Otherwise: a second-channel lead turns off only the second channel; any other lead turns off both.
+  // Each lane turns off only itself after a claim (unless that lane is in keep-going mode). The other lane is untouched.
   const second = isSecond(event.channel);
-  const wasSecondArmed = state.armedSecond;
-  if (!state.stayOn) {
+  const turnOff = second ? !state.stayOnSecond : !state.stayOn;
+  if (turnOff) {
     if (second) state.armedSecond = false;
-    else { state.armed = false; state.armedSecond = false; }
+    else state.armed = false;
   }
   const leadMs = Number(event.ts) * 1000;
 
@@ -334,7 +357,7 @@ async function claim(event, heardAt = Date.now()) {
 
   try {
     if (!INSTANT && (await alreadyClaimed)) {
-      await say(`ℹ️ Skipped: you already replied to that lead in <#${event.channel}>. ${afterClaim()}`);
+      await say(`ℹ️ Skipped: you already replied to that lead in <#${event.channel}>. ${afterClaim(event.channel)}`);
     } else {
       const sent = await (firstReply || postWithRetry(event));
       const actual = Math.round(Number(sent.ts) * 1000 - leadMs); // exact: Slack's own timestamps
@@ -348,14 +371,15 @@ async function claim(event, heardAt = Date.now()) {
       const ok = INSTANT || (actual >= MIN_MS && actual <= MAX_MS);
       const heard = Math.max(0, Math.round(heardAt + clockOffset - leadMs)); // how late Slack told us about the lead
       log(`Claimed ${event.channel} ${event.ts}: Slack told us ${heard}ms after the lead, reply landed ${actual}ms after it (${count} t's)`);
-      await say(`${ok ? "⚡" : "⚠️"} Claimed 1 lead in <#${event.channel}>: replied "${CLAIM_TEXT}" ${count > 1 ? `x${count} ` : ""}(landed ${actual}ms after the lead; Slack told us about it after ~${heard}ms, so our part took ~${Math.max(0, actual - heard)}ms)${ok ? "" : " (outside the 700-900ms window)"}. ${afterClaim()}`);
+      await say(`${ok ? "⚡" : "⚠️"} Claimed 1 lead in <#${event.channel}>: replied "${CLAIM_TEXT}" ${count > 1 ? `x${count} ` : ""}(landed ${actual}ms after the lead; Slack told us about it after ~${heard}ms, so our part took ~${Math.max(0, actual - heard)}ms)${ok ? "" : " (outside the 700-900ms window)"}. ${afterClaim(event.channel)}`);
     }
   } catch (err) {
     claimedLeads.delete(key); // failed: the backup check may still claim this lead
     state.claimed = [...claimedLeads].slice(-50);
-    if (state.stayOn) {} // was never turned off
-    else if (second) state.armedSecond = true; // failed: stay armed so the next lead is still claimed
-    else { state.armed = true; state.armedSecond = wasSecondArmed; }
+    if (turnOff) { // failed: stay armed so the next lead is still claimed
+      if (second) state.armedSecond = true;
+      else state.armed = true;
+    }
     save();
     log("Claim failed:", err.message);
     await say(`⚠️ Claim failed in <#${event.channel}>: ${hint(err.message)}. Still ON.`);
@@ -383,29 +407,34 @@ function control(event) {
     after = selfCheck;
   } else if (cmd === "unwatch" && ids.length) {
     state.channels = state.channels.filter((c) => !ids.includes(c));
-    if (ids.includes(state.second)) { state.second = null; state.armedSecond = false; }
+    if (ids.includes(state.second)) { state.second = null; state.armedSecond = false; state.secondCleared = true; }
     save();
     reply = `🛑 Stopped watching ${ids.map((i) => `<#${i}>`).join(", ")}`;
   } else if (cmd === "second" && ids.length) {
+    if (state.second !== ids[0]) state.armedSecond = false;
     state.second = ids[0];
+    state.secondCleared = false;
     if (!state.channels.includes(state.second)) state.channels.push(state.second);
-    state.armedSecond = state.armed; // joins in straight away if the bot is already ON
-    state.armedSecondAt = ((Date.now() + clockOffset) / 1000 - 1).toFixed(6);
     save();
-    reply = `✅ <#${state.second}> is now the second channel. On claims one lead in it and stays ON for your other channels. A lead claimed anywhere else turns both off.`;
+    reply = `✅ <#${state.second}> is now opt-in 2. It has its own buttons in the panel and is switched on and off separately from opt-in 1.`;
     after = selfCheck;
   } else if (cmd === "second" && /\boff\b/i.test(text)) {
     const was = state.second;
-    state.second = null; state.armedSecond = false; save();
-    reply = was ? `✅ <#${was}> is a normal watched channel again (one lead in any channel turns the bot OFF). Type \`unwatch <#${was}>\` to stop watching it.` : "There is no second channel set.";
-  } else if (cmd === "on") {
-    const keep = /\b(all|keep|every)\b/i.test(text); // "on" = one lead; "on all" / "on keep" = keep going
-    arm(keep);
-    warmFastLane();
-    reply = state.second || keep ? armedText() : "🟢 ON: will claim the next lead, then turn off";
-    after = () => warnIfNotReady("Bot is ON");
-  } else if (cmd === "off") {
-    disarm(); reply = "🔴 OFF";
+    state.second = null; state.armedSecond = false; state.secondCleared = true; save();
+    reply = was ? `✅ <#${was}> is now part of opt-in 1. Type \`unwatch <#${was}>\` to stop watching it.` : "There is no opt-in 2 channel set.";
+  } else if (cmd === "on" || cmd === "off") {
+    // "on" / "off" = both lanes; "on 1", "on 2", "off 2"... = one lane; add "all" / "keep" to keep going.
+    const which = /\b(2|two)\b/.test(text) ? "2" : /\b(1|one)\b/.test(text) ? "1" : "both";
+    if (which === "2" && !state.second) {
+      reply = "Opt-in 2 isn't set up yet. Type: second #optin-leads-2";
+    } else if (cmd === "on") {
+      arm(/\b(all|keep|every)\b/i.test(text), which);
+      warmFastLane();
+      reply = armedText();
+      after = () => warnIfNotReady("Bot is ON");
+    } else {
+      disarm(which); reply = armedText();
+    }
   } else if (cmd === "ignore" || cmd === "unignore") {
     const users = [...text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/g)].map((m) => m[1]);
     const name = text.replace(/^\S+\s*/, "").replace(/<[@#][^>]*>/g, "").replace(/\s+/g, " ").trim();
@@ -431,7 +460,7 @@ function control(event) {
   } else if (cmd === "ping") {
     after = pingSlack;
   } else if (cmd === "status") {
-    reply = `${armedText()} · reply "${CLAIM_TEXT}" ${INSTANT ? "INSTANT" : `at ${MIN_MS}-${MAX_MS}ms`} · watching: ${state.channels.map((c) => `<#${c}>`).join(", ") || "nothing yet"} · replies once, only to AIBot "New Lead Alert" messages${state.leadBotId ? " (locked to its app ID)" : ""}\nCommands: on (1 lead), on all (keep going), off, status, check, ping, watch #channel, unwatch #channel, second #channel, second off, ignore @person, unignore @person, ignored`;
+    reply = `${armedText()}\nreply "${CLAIM_TEXT}" ${INSTANT ? "INSTANT" : `at ${MIN_MS}-${MAX_MS}ms`} · watching: ${state.channels.map((c) => `<#${c}>`).join(", ") || "nothing yet"} · replies once, only to AIBot "New Lead Alert" messages${state.leadBotId ? " (locked to its app ID)" : ""}\nCommands: on / off (both), on 1, on 1 all, off 1, on 2, on 2 all, off 2, status, check, ping, watch #channel, unwatch #channel, second #channel, second off, ignore @person, unignore @person, ignored`;
   } else {
     panel();
     return;
@@ -441,19 +470,28 @@ function control(event) {
   if (after) after().catch((e) => log("check failed:", e.message));
 }
 
+// Button action IDs -> [what to do, which lane]. "on"/"on_keep"/"off" are opt-in 1.
+const BUTTONS = {
+  on: ["on", "1"], on_keep: ["keep", "1"], off: ["off", "1"],
+  on2: ["on", "2"], on2_keep: ["keep", "2"], off2: ["off", "2"],
+};
 function panel() {
-  return slack("chat.postMessage", SLACK_BOT_TOKEN, {
-    channel: CONTROL_CHANNEL,
-    text: armedText(),
-    blocks: [
-      { type: "section", text: { type: "mrkdwn", text: `${armedText("*")}\nWatching: ${state.channels.map((c) => `<#${c}>`).join(", ") || "nothing yet (type `watch #your-leads-channel`)"}` } },
-      { type: "actions", elements: [
-        { type: "button", action_id: "on", text: { type: "plain_text", text: "On (1 lead)" }, style: "primary" },
-        { type: "button", action_id: "on_keep", text: { type: "plain_text", text: "On (keep going)" }, style: "primary" },
-        { type: "button", action_id: "off", text: { type: "plain_text", text: "Off" }, style: "danger" },
-      ] },
-    ],
-  }).catch((e) => log("panel failed:", e.message));
+  const btn = (id, text, style) => ({ type: "button", action_id: id, text: { type: "plain_text", text }, style });
+  const one = `*Opt-in 1* (${oneChannels()}): ${laneState(state.armed, state.stayOn)}`;
+  const blocks = [
+    { type: "section", text: { type: "mrkdwn", text: one } },
+    { type: "actions", elements: [btn("on", "Watch opt-in 1 (1 lead)", "primary"), btn("on_keep", "Watch opt-in 1 (keep going)", "primary"), btn("off", "Stop opt-in 1", "danger")] },
+  ];
+  if (state.second) {
+    blocks.push(
+      { type: "section", text: { type: "mrkdwn", text: `*Opt-in 2* (<#${state.second}>): ${laneState(state.armedSecond, state.stayOnSecond)}` } },
+      { type: "actions", elements: [btn("on2", "Watch opt-in 2 (1 lead)", "primary"), btn("on2_keep", "Watch opt-in 2 (keep going)", "primary"), btn("off2", "Stop opt-in 2", "danger")] },
+    );
+  } else {
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: "*Opt-in 2*: not set up. Type `second #optin-leads-2`" } });
+  }
+  return slack("chat.postMessage", SLACK_BOT_TOKEN, { channel: CONTROL_CHANNEL, text: armedText(), blocks })
+    .catch((e) => log("panel failed:", e.message));
 }
 
 // ---------- safety net: while ON, also read the channels directly ----------
@@ -461,11 +499,11 @@ let polling = false;
 let pollPausedUntil = 0;
 let pollFails = 0; // consecutive failed backup checks
 async function catchUp() {
-  if (!state.armed || polling || Date.now() < pollPausedUntil) return;
+  if (!anyOn() || polling || Date.now() < pollPausedUntil) return;
   polling = true;
   try {
     for (const channel of state.channels) {
-      if (!state.armed) break;
+      if (!anyOn()) break;
       if (!armedFor(channel)) continue;
       const oldest = isSecond(channel) ? state.armedSecondAt : state.armedAt;
       const { messages = [] } = await slack("conversations.history", SLACK_USER_TOKEN, { channel, oldest, limit: 50 }, 7000);
@@ -483,8 +521,8 @@ async function catchUp() {
   }
 }
 every(() => catchUp().catch(() => {}), 1200);
-every(() => { if (state.armed) calibrate(); }, 180000); // keep the clock fresh while ON
-every(() => { if (state.armed) warmFastLane(); }, 2500); // while ON: keep the fast lane warm so the reply never waits for a new handshake
+every(() => { if (anyOn()) calibrate(); }, 180000); // keep the clock fresh while ON
+every(() => { if (anyOn()) warmFastLane(); }, 2500); // while ON: keep the fast lane warm so the reply never waits for a new handshake
 
 // While ON, re-check every 5 minutes that keys and channels still work, so a problem is reported BEFORE a lead arrives.
 async function readiness() {
@@ -502,7 +540,7 @@ async function warnIfNotReady(prefix) {
   if (bad.length) await say(`⚠️ ${prefix} but NOT READY, a lead would be missed:\n• ${bad.join("\n• ")}\nType \`check\` for details.`);
   return bad.length === 0;
 }
-every(() => { if (state.armed) warnIfNotReady("Bot is ON").catch(() => {}); }, 300000);
+every(() => { if (anyOn()) warnIfNotReady("Bot is ON").catch(() => {}); }, 300000);
 
 // ---------- connection: reconnects forever, with a watchdog ----------
 // A new connection is always opened BEFORE the old one is closed, so there is never a moment with no one listening.
@@ -527,12 +565,13 @@ function onMessage(msg, heardAt) {
     else claim(e, heardAt).catch((err) => log("claim error:", err.message));
   }
   if (msg.type === "interactive" && msg.payload.user?.id === CLAIM_USER_ID) {
-    const a = msg.payload.actions?.[0]?.action_id;
-    if (a === "on" || a === "on_keep" || a === "off") {
-      if (a === "off") disarm();
-      else { arm(a === "on_keep"); warmFastLane(); }
+    const b = BUTTONS[msg.payload.actions?.[0]?.action_id];
+    if (b) {
+      const [what, which] = b;
+      if (what === "off") disarm(which);
+      else { arm(what === "keep", which); warmFastLane(); }
       panel();
-      if (a !== "off") warnIfNotReady("Bot is ON").catch((e) => log("readiness failed:", e.message));
+      if (what !== "off") warnIfNotReady(`${which === "2" ? "Opt-in 2" : "Opt-in 1"} is ON`).catch((e) => log("readiness failed:", e.message));
     }
   }
 }
@@ -636,4 +675,4 @@ if (require.main === module) {
     supervise();
   }
 }
-module.exports = { claim, control, state, arm, slack, calibrate, pickReplyCount, config }; // for tests
+module.exports = { claim, control, onMessage, state, arm, disarm, slack, calibrate, pickReplyCount, config }; // for tests

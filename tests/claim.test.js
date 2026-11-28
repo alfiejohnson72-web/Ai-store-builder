@@ -6,7 +6,7 @@ const path = require("node:path");
 
 Object.assign(process.env, {
   SLACK_APP_TOKEN: "xapp-test", SLACK_BOT_TOKEN: "xoxb-test", SLACK_USER_TOKEN: "xoxp-test",
-  CLAIM_USER_ID: "UME", CONTROL_CHANNEL: "CCTRL", CLAIM_CHANNELS: "CLEADS",
+  CLAIM_USER_ID: "UME", CONTROL_CHANNEL: "CCTRL", CLAIM_CHANNELS: "CLEADS", OPTIN2_CHANNEL: "",
 });
 const calls = [];
 let tsN = 1000;
@@ -35,7 +35,7 @@ const lead = (extra = {}) => ({
 
 (async () => {
   let n = 0;
-  const test = async (name, fn) => { calls.length = 0; bot.state.armed = false; bot.state.armedSecond = false; bot.state.second = null; bot.state.leadBotId = null; await fn(); console.log("ok -", name); n++; };
+  const test = async (name, fn) => { calls.length = 0; bot.state.armed = false; bot.state.armedSecond = false; bot.state.stayOn = false; bot.state.stayOnSecond = false; bot.state.second = null; bot.state.leadBotId = null; await fn(); console.log("ok -", name); n++; };
   const withSecond = () => { bot.state.second = "COPT2"; if (!bot.state.channels.includes("COPT2")) bot.state.channels.push("COPT2"); };
 
   await test("replies exactly one 't' to an AIBot lead, then turns OFF", async () => {
@@ -108,40 +108,84 @@ const lead = (extra = {}) => ({
     assert.strictEqual(tReplies().length, 0);
   });
 
-  await test("second channel: an optin-2 lead turns off only optin-2, optin-1 stays ON", async () => {
+  await test("opt-in 2: a lead there turns off only opt-in 2, opt-in 1 stays ON", async () => {
     withSecond();
     bot.arm();
     await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
     assert.strictEqual(tReplies().length, 1);
     assert.strictEqual(bot.state.armed, true);
     assert.strictEqual(bot.state.armedSecond, false);
-    await bot.claim(lead({ channel: "COPT2", ts: fresh() })); // optin-2 is done until On is pressed again
+    await bot.claim(lead({ channel: "COPT2", ts: fresh() })); // opt-in 2 is done until it is switched on again
     assert.strictEqual(tReplies().length, 1);
-    await bot.claim(lead({ ts: fresh() })); // optin-1 still claims
+    await bot.claim(lead({ ts: fresh() })); // opt-in 1 still claims
     assert.strictEqual(tReplies().length, 2);
     assert.strictEqual(tReplies()[1].body.channel, "CLEADS");
     assert.strictEqual(bot.state.armed, false);
   });
 
-  await test("second channel: an optin-1 lead turns off optin-2 as well", async () => {
+  await test("opt-in 1: a lead there turns off only opt-in 1, opt-in 2 stays ON", async () => {
     withSecond();
     bot.arm();
     await bot.claim(lead({ ts: fresh() }));
     assert.strictEqual(bot.state.armed, false);
-    assert.strictEqual(bot.state.armedSecond, false);
-    await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
-    assert.strictEqual(tReplies().length, 1);
-  });
-
-  await test("second channel: pressing On again re-arms optin-2", async () => {
-    withSecond();
-    bot.arm();
-    await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
-    bot.arm();
     assert.strictEqual(bot.state.armedSecond, true);
     await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
     assert.strictEqual(tReplies().length, 2);
+    assert.strictEqual(bot.state.armedSecond, false);
+  });
+
+  await test("buttons: 'Watch opt-in 2' arms only opt-in 2, 'Watch opt-in 1' arms only opt-in 1", async () => {
+    withSecond();
+    const press = (id) => bot.onMessage({ type: "interactive", payload: { user: { id: "UME" }, actions: [{ action_id: id }] } });
+    press("on2");
+    assert.strictEqual(bot.state.armedSecond, true);
+    assert.strictEqual(bot.state.armed, false);
+    await bot.claim(lead({ ts: fresh() })); // opt-in 1 is off: ignored
+    assert.strictEqual(tReplies().length, 0);
+    await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
+    assert.strictEqual(tReplies().length, 1);
+    assert.strictEqual(bot.state.armedSecond, false);
+    press("on");
     assert.strictEqual(bot.state.armed, true);
+    assert.strictEqual(bot.state.armedSecond, false);
+    press("on2_keep");
+    press("off");
+    assert.strictEqual(bot.state.armed, false);
+    assert.strictEqual(bot.state.armedSecond, true);
+    await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
+    await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
+    assert.strictEqual(tReplies().length, 3);
+    assert.strictEqual(bot.state.armedSecond, true); // keep going
+    press("off2");
+    assert.strictEqual(bot.state.armedSecond, false);
+    await wait(100);
+  });
+
+  await test("each lane keeps its own mode: opt-in 1 keep going, opt-in 2 one lead", async () => {
+    withSecond();
+    bot.arm(true, "1");
+    bot.arm(false, "2");
+    await bot.claim(lead({ ts: fresh() }));
+    await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
+    await bot.claim(lead({ ts: fresh() }));
+    await bot.claim(lead({ channel: "COPT2", ts: fresh() }));
+    assert.strictEqual(tReplies().length, 3);
+    assert.strictEqual(bot.state.armed, true);
+    assert.strictEqual(bot.state.armedSecond, false);
+  });
+
+  await test("typed 'on 2', 'off 2', 'on 1 all'", async () => {
+    withSecond();
+    const type = (text) => bot.control({ channel: "CCTRL", user: "UME", ts: fresh(), text });
+    type("on 2");
+    assert.deepStrictEqual([bot.state.armed, bot.state.armedSecond], [false, true]);
+    type("on 1 all");
+    assert.deepStrictEqual([bot.state.armed, bot.state.stayOn, bot.state.armedSecond], [true, true, true]);
+    type("off 2");
+    assert.deepStrictEqual([bot.state.armed, bot.state.armedSecond], [true, false]);
+    type("off");
+    assert.deepStrictEqual([bot.state.armed, bot.state.armedSecond], [false, false]);
+    await wait(100);
   });
 
   await test("without a second channel, a lead in any watched channel turns everything OFF", async () => {
@@ -160,6 +204,7 @@ const lead = (extra = {}) => ({
     bot.control({ channel: "CCTRL", user: "UME", ts: fresh(), text: "on" });
     assert.strictEqual(bot.state.armedSecond, true);
     bot.control({ channel: "CCTRL", user: "UME", ts: fresh(), text: "second off" });
+    assert.strictEqual(bot.state.secondCleared, true);
     assert.strictEqual(bot.state.second, null);
     assert.strictEqual(bot.state.armedSecond, false);
     bot.control({ channel: "CCTRL", user: "UME", ts: fresh(), text: "off" });
@@ -195,7 +240,7 @@ const lead = (extra = {}) => ({
     await wait(50);
   });
 
-  await test("stay-on mode: a second-channel lead keeps everything ON", async () => {
+  await test("stay-on mode: an opt-in 2 lead keeps everything ON", async () => {
     withSecond();
     bot.arm(true);
     await bot.claim(lead({ channel: "COPT2", ts: fresh() }));

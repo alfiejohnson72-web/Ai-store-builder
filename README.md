@@ -19,21 +19,22 @@ It installs Node.js if needed, downloads the newest bot to `%USERPROFILE%\LeadCl
 7. `npm start` and leave it running.
 
 ## Using it
-The bot posts a panel in Bot Control with **On (1 lead)**, **On (keep going)** and **Off** buttons.
-1. Type `watch #optin-1` once (pick the channel from Slack's dropdown).
-2. Press **On (1 lead)**: it claims the **next lead** with a lowercase `t` as you, then turns itself OFF and tells you.
-3. Or press **On (keep going)**: it claims **every new lead** (one `t` each) until you press **Off**.
-   Typed commands do the same: `on` (1 lead), `on all` (keep going), `off`.
+The bot posts a panel in Bot Control with two rows of buttons, one for each lead channel:
 
-### Watching optin-2 as well (second channel)
-Type `second #optin-2` once. From then on, **On** arms both channels:
-- A lead claimed in **optin-2** turns off optin-2 only. The bot stays ON for optin-1.
-- A lead claimed in **optin-1** turns everything off, optin-2 included.
-- Pressing **On** again re-arms optin-2.
+| Opt-in 1 (#optin-leads-1) | Opt-in 2 (#optin-leads-2) |
+|---|---|
+| **Watch opt-in 1 (1 lead)** | **Watch opt-in 2 (1 lead)** |
+| **Watch opt-in 1 (keep going)** | **Watch opt-in 2 (keep going)** |
+| **Stop opt-in 1** | **Stop opt-in 2** |
 
-Type `second off` to go back to one lead in any channel turning the bot off.
+- The two channels are separate. Turn on one, the other, or both.
+- **(1 lead)** claims the next lead in that channel with a lowercase `t` as you, then turns only that channel off.
+- **(keep going)** claims every new lead in that channel until you press Stop.
+- Both channels use the same instant reply.
 
-Text commands (only you are obeyed): `on`, `off`, `status`, `watch #channel`, `unwatch #channel`, `second #channel`, `second off`.
+Opt-in 2 is set up out of the box as #optin-leads-2. To use a different channel, type `second #channel`. `second off` folds it back into opt-in 1.
+
+Typed commands do the same (only you are obeyed): `on` / `off` (both channels), `on 1`, `on 1 all`, `off 1`, `on 2`, `on 2 all`, `off 2`, `status`, `check`, `ping`, `watch #channel`, `unwatch #channel`.
 
 Bot- or form-posted leads are claimed too. Set `CLAIM_MATCH` (regex) if a channel has non-lead chatter.
 
