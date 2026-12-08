@@ -37,3 +37,10 @@ Bot- or form-posted leads are claimed too. Set `CLAIM_MATCH` (regex) if a channe
 3. Apply. Open the worker's **Logs**; wait for "Connected.". In Bot Control, press **On**.
 4. Type `ping` in Bot Control to see the round trip to Slack from the server, and compare with your own computer.
 Stop any copy running on your own computer first: only one copy may run at a time.
+
+## If the buttons show a ⚠️
+Slack shows a ⚠️ next to a button when nothing answered the press within 3 seconds. The bot answers every press first, before doing anything else, so a ⚠️ means the press never reached a working copy of the bot:
+- **The connection had died silently** (Wi-Fi blip, or the Mac went to sleep). The bot now pings Slack every 5 seconds and opens a fresh connection within about 12 seconds of the line going quiet, or straight away after the computer wakes up. Presses made while the computer is asleep can still get a ⚠️, so keep the Mac awake and plugged in, or run the bot on the server.
+- **Two copies are running** (two Terminal windows, two computers, or your Mac plus the server). Slack hands each press to just one of them. The bot now posts a warning in Bot Control when it sees another copy. Stop all but one.
+
+Tests: `node tests/claim.test.js && node tests/socket.test.js`
