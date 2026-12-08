@@ -55,11 +55,13 @@ const state = { armed: false, stayOn: false, armedAt: "0", second: null, secondC
 try {
   Object.assign(state, JSON.parse(fs.readFileSync(STATE_FILE, "utf8")));
 } catch {}
-// Opt-in 2 is set up out of the box (unless you typed `second off`).
-if (!state.second && !state.secondCleared && /^[CG][A-Z0-9]+$/.test(OPTIN2_DEFAULT)) {
+// Opt-in 2 always has its own panel: if no opt-in 2 channel is set (even after `unwatch` or `second off`), use #optin-leads-2.
+function ensureSecond() {
+  if (state.second || !/^[CG][A-Z0-9]+$/.test(OPTIN2_DEFAULT)) return;
   state.second = OPTIN2_DEFAULT;
   if (!state.channels.includes(OPTIN2_DEFAULT)) state.channels.push(OPTIN2_DEFAULT);
 }
+ensureSecond();
 function save() {
   try {
     const tmp = STATE_FILE + ".tmp";
@@ -384,7 +386,7 @@ async function claim(event, heardAt = Date.now()) {
     log("Claim failed:", err.message);
     await say(`⚠️ Claim failed in <#${event.channel}>: ${hint(err.message)}. Still ON.`);
   }
-  panel();
+  panel(second ? "2" : "1");
 }
 let corr = -120; // ms; learned shift so the reply LANDS at TARGET_MS
 
@@ -475,23 +477,30 @@ const BUTTONS = {
   on: ["on", "1"], on_keep: ["keep", "1"], off: ["off", "1"],
   on2: ["on", "2"], on2_keep: ["keep", "2"], off2: ["off", "2"],
 };
-function panel() {
-  const btn = (id, text, style) => ({ type: "button", action_id: id, text: { type: "plain_text", text }, style });
-  const one = `*Opt-in 1* (${oneChannels()}): ${laneState(state.armed, state.stayOn)}`;
-  const blocks = [
-    { type: "section", text: { type: "mrkdwn", text: one } },
-    { type: "actions", elements: [btn("on", "Watch opt-in 1 (1 lead)", "primary"), btn("on_keep", "Watch opt-in 1 (keep going)", "primary"), btn("off", "Stop opt-in 1", "danger")] },
-  ];
-  if (state.second) {
-    blocks.push(
-      { type: "section", text: { type: "mrkdwn", text: `*Opt-in 2* (<#${state.second}>): ${laneState(state.armedSecond, state.stayOnSecond)}` } },
-      { type: "actions", elements: [btn("on2", "Watch opt-in 2 (1 lead)", "primary"), btn("on2_keep", "Watch opt-in 2 (keep going)", "primary"), btn("off2", "Stop opt-in 2", "danger")] },
-    );
-  } else {
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: "*Opt-in 2*: not set up. Type `second #optin-leads-2`" } });
-  }
-  return slack("chat.postMessage", SLACK_BOT_TOKEN, { channel: CONTROL_CHANNEL, text: armedText(), blocks })
-    .catch((e) => log("panel failed:", e.message));
+// One simple panel per channel, each with its own On and Off. which: "1", "2" or "both".
+function lanePanel(which) {
+  const two = which === "2";
+  const on = two ? state.armedSecond : state.armed;
+  const keep = two ? state.stayOnSecond : state.stayOn;
+  const name = two ? "Opt-in 2" : "Opt-in 1";
+  const status = on ? `🟢 *${name} ON*: ${keep ? "claiming every new lead until you press Off" : "claiming the next lead"}` : `🔴 *${name} OFF*`;
+  const watching = two ? `<#${state.second}>` : oneChannels();
+  return slack("chat.postMessage", SLACK_BOT_TOKEN, {
+    channel: CONTROL_CHANNEL,
+    text: `${name} ${on ? "ON" : "OFF"}`,
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: `${status}\nWatching: ${watching}` } },
+      { type: "actions", elements: [
+        { type: "button", action_id: two ? "on2" : "on", text: { type: "plain_text", text: "On" }, style: "primary" },
+        { type: "button", action_id: two ? "off2" : "off", text: { type: "plain_text", text: "Off" }, style: "danger" },
+      ] },
+    ],
+  }).catch((e) => log("panel failed:", e.message));
+}
+async function panel(which = "both") {
+  ensureSecond();
+  if (which !== "2") await lanePanel("1");
+  if (which !== "1" && state.second) await lanePanel("2");
 }
 
 // ---------- safety net: while ON, also read the channels directly ----------
@@ -542,7 +551,119 @@ async function warnIfNotReady(prefix) {
 }
 every(() => { if (anyOn()) warnIfNotReady("Bot is ON").catch(() => {}); }, 300000);
 
-// ---------- connection: reconnects forever, with a watchdog ----------
+// ---------- WebSocket client (built in, no dependencies) that notices a dead connection within seconds ----------
+// Node's own WebSocket can't send pings, so when a connection dies silently (Wi-Fi blip, router timeout, the Mac
+// sleeping) the bot doesn't notice for minutes. Slack keeps sending button presses down the dead line, nobody
+// answers within 3 seconds, and Slack shows a ⚠️ next to the buttons. This client pings Slack every few seconds and
+// drops the connection (so a fresh one is opened) as soon as Slack stops answering or the computer has been asleep.
+function openSocket(url, { pingEvery = 5000, deadAfter = 12000 } = {}) {
+  const crypto = require("node:crypto");
+  const u = new URL(url);
+  const secure = u.protocol === "wss:";
+  const port = Number(u.port) || (secure ? 443 : 80);
+  const key = crypto.randomBytes(16).toString("base64");
+  const s = { readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null };
+  const raw = secure
+    ? require("node:tls").connect({ host: u.hostname, port, servername: u.hostname, ALPNProtocols: ["http/1.1"] })
+    : require("node:net").connect({ host: u.hostname, port });
+  raw.setNoDelay(true);
+  raw.setKeepAlive(true, 5000);
+  let buf = Buffer.alloc(0), handshook = false, frags = [], fragOp = 0, closed = false, timer = null;
+  let lastHeard = Date.now(), lastTick = Date.now();
+  const frame = (op, payload = Buffer.alloc(0)) => {
+    const len = payload.length;
+    let head;
+    if (len < 126) head = Buffer.from([0x80 | op, 0x80 | len]);
+    else if (len < 65536) { head = Buffer.alloc(4); head[0] = 0x80 | op; head[1] = 0x80 | 126; head.writeUInt16BE(len, 2); }
+    else { head = Buffer.alloc(10); head[0] = 0x80 | op; head[1] = 0x80 | 127; head.writeBigUInt64BE(BigInt(len), 2); }
+    const mask = crypto.randomBytes(4); // a client must mask everything it sends
+    const body = Buffer.from(payload);
+    for (let i = 0; i < len; i++) body[i] ^= mask[i & 3];
+    return Buffer.concat([head, mask, body]);
+  };
+  const write = (op, payload) => {
+    if (s.readyState !== 1) throw new Error("connection is not open");
+    raw.write(frame(op, payload));
+  };
+  const finish = (why) => {
+    if (closed) return;
+    closed = true;
+    s.readyState = 3;
+    clearInterval(timer);
+    clearTimeout(openTimeout);
+    raw.destroy();
+    if (why) log("Connection dropped:", why);
+    if (s.onclose) s.onclose({ reason: why || "" });
+  };
+  const openTimeout = setTimeout(() => finish("Slack took too long to open the connection"), 10000);
+  s.send = (text) => write(1, Buffer.from(String(text), "utf8"));
+  s.close = () => {
+    if (s.readyState !== 1) return finish();
+    try { write(8, Buffer.from([0x03, 0xe8])); } catch {}
+    s.readyState = 2;
+    setTimeout(() => finish(), 1000).unref();
+  };
+  raw.once(secure ? "secureConnect" : "connect", () => {
+    raw.write(`GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+      `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+  });
+  raw.on("data", (chunk) => {
+    lastHeard = Date.now(); // anything at all from Slack (messages, pings, pongs) proves the line is alive
+    buf = Buffer.concat([buf, chunk]);
+    if (!handshook) {
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      const head = buf.subarray(0, end).toString("latin1");
+      buf = buf.subarray(end + 4);
+      const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+      if (!/^HTTP\/1\.1 101/.test(head) || !head.includes(accept)) return finish("Slack refused the connection: " + head.split("\r\n")[0]);
+      handshook = true;
+      clearTimeout(openTimeout);
+      s.readyState = 1;
+      timer = setInterval(() => {
+        const now = Date.now();
+        const slept = now - lastTick > pingEvery * 3; // timers stop while a computer sleeps
+        lastTick = now;
+        if (slept) return finish("this computer was asleep, so the connection is stale");
+        if (now - lastHeard > deadAfter) return finish(`Slack stopped answering for ${Math.round((now - lastHeard) / 1000)}s`);
+        try { write(9, Buffer.from(String(now))); } catch {}
+      }, pingEvery);
+      if (s.onopen) try { s.onopen(); } catch (e) { log("onopen error:", e.message); }
+    }
+    while (!closed && buf.length >= 2) {
+      const fin = (buf[0] & 0x80) !== 0, op = buf[0] & 0x0f, masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f, off = 2;
+      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+      const maskKey = masked ? buf.subarray(off, off + 4) : null;
+      if (masked) off += 4;
+      if (buf.length < off + len) return; // wait for the rest of the frame
+      const data = Buffer.from(buf.subarray(off, off + len));
+      buf = buf.subarray(off + len);
+      if (maskKey) for (let i = 0; i < data.length; i++) data[i] ^= maskKey[i & 3];
+      if (op === 9) { try { write(10, data); } catch {} } // Slack's ping: answer with a pong
+      else if (op === 10) {} // pong: the line is alive
+      else if (op === 8) { try { if (s.readyState === 1) write(8, data.subarray(0, 2)); } catch {} return finish(); }
+      else if (op <= 2) {
+        if (op !== 0) fragOp = op;
+        frags.push(data);
+        if (fin) {
+          const whole = Buffer.concat(frags);
+          frags = [];
+          if (fragOp === 1 && s.onmessage) try { s.onmessage({ data: whole.toString("utf8") }); } catch (e) { log("message error:", e.message); }
+        }
+      }
+    }
+  });
+  raw.on("error", (e) => {
+    if (s.onerror) try { s.onerror(e); } catch {}
+    finish(e.message);
+  });
+  raw.on("close", () => finish());
+  return s;
+}
+
+// ---------- connection: reconnects forever ----------
 // A new connection is always opened BEFORE the old one is closed, so there is never a moment with no one listening.
 let ws = null;
 let gen = 0;
@@ -550,6 +671,8 @@ let backoff = 1000;
 let lastActivity = Date.now();
 let firstConnect = true;
 let reconnectTimer = null;
+const liveSockets = new Set(); // our own open connections (normally 1; 2 for a few seconds while switching)
+let lastOwnClose = 0;
 
 function scheduleReconnect() {
   clearTimeout(reconnectTimer);
@@ -570,10 +693,41 @@ function onMessage(msg, heardAt) {
       const [what, which] = b;
       if (what === "off") disarm(which);
       else { arm(what === "keep", which); warmFastLane(); }
-      panel();
+      panel(which);
       if (what !== "off") warnIfNotReady(`${which === "2" ? "Opt-in 2" : "Opt-in 1"} is ON`).catch((e) => log("readiness failed:", e.message));
     }
   }
+}
+
+// Everything Slack sends down a connection comes through here. Button presses are acknowledged before anything else
+// (Slack shows ⚠️ if it hears nothing within 3 seconds); a lead's "t" is sent first and acknowledged right after.
+function onSocketMessage(sock, text, heardAt = Date.now()) {
+  let msg;
+  try { msg = JSON.parse(text); } catch (e) { return log("message error:", e.message); }
+  const ack = () => { if (msg.envelope_id) try { sock.send(JSON.stringify({ envelope_id: msg.envelope_id })); } catch (e) { log("Could not acknowledge:", e.message); } };
+  if (msg.type !== "events_api") ack();
+  if (msg.type === "hello") return checkOtherCopies(msg.num_connections);
+  if (msg.type === "disconnect") { // Slack is about to close this one: open the next one first
+    if (ws === sock) connect();
+    return;
+  }
+  try {
+    onMessage(msg, heardAt);
+  } catch (e) {
+    log("message error:", e.message);
+  } finally {
+    if (msg.type === "events_api") ack(); // always acknowledged, even if handling it failed
+  }
+}
+
+// Slack tells us how many connections this app has. More than ours means another copy of the bot is running
+// (another Terminal window, another computer, or the Render server). Slack hands each button press to just ONE of
+// them, so the other copy gets some of your presses and the panel seems to ignore you.
+function checkOtherCopies(total) {
+  const others = Number(total) - liveSockets.size;
+  log(`Slack says this app has ${total} connection(s); ${liveSockets.size} are this bot's.`);
+  if (!(others > 0) || Date.now() - lastOwnClose < 15000) return;
+  alertOnce("copies", `⚠️ Another copy of the lead claimer is connected to Slack (${others} extra connection${others > 1 ? "s" : ""}). Button presses can go to that copy instead of this one. Stop every other copy: close other Terminal windows running \`npm start\`, other computers, and the Render server if you're running on your Mac (or the other way round). Keep only one.`);
 }
 
 async function connect() {
@@ -581,13 +735,14 @@ async function connect() {
   try {
     const { url } = await slack("apps.connections.open", SLACK_APP_TOKEN);
     if (my !== gen) return;
-    const sock = new WebSocket(url);
+    const sock = openSocket(url);
     let opened = false;
     sock.onopen = async () => {
       opened = true;
+      liveSockets.add(sock);
       const old = ws;
       ws = sock; // the new connection takes over; the old one keeps listening a few more seconds, then closes
-      if (old && old !== sock) setTimeout(() => { try { old.close(); } catch {} }, 5000);
+      if (old && old !== sock) setTimeout(() => { lastOwnClose = Date.now(); try { old.close(); } catch {} }, 5000);
       backoff = 1000;
       lastActivity = Date.now();
       log("Connected.");
@@ -600,26 +755,9 @@ async function connect() {
       }
       catchUp().catch(() => {}); // anything that landed while we were offline
     };
-    sock.onmessage = (m) => {
-      const heardAt = Date.now(); // events from the outgoing connection still count while the new one takes over
-      try {
-        const msg = JSON.parse(m.data);
-        if (msg.type === "disconnect") { // Slack is about to close this one: open the next one first
-          if (ws === sock) connect();
-          return;
-        }
-        const ack = () => { if (msg.envelope_id) try { sock.send(JSON.stringify({ envelope_id: msg.envelope_id })); } catch {} };
-        if (msg.type !== "events_api") ack(); // button clicks: answer Slack first, so it never shows a ⚠️
-        try {
-          onMessage(msg, heardAt); // for a lead, the "t" is already on its way before we acknowledge the event
-        } finally {
-          if (msg.type === "events_api") ack(); // always acknowledged, even if handling it failed
-        }
-      } catch (e) {
-        log("message error:", e.message);
-      }
-    };
+    sock.onmessage = (m) => onSocketMessage(sock, m.data, Date.now());
     sock.onclose = () => {
+      if (liveSockets.delete(sock)) lastOwnClose = Date.now();
       if (ws !== sock) { // an old connection we already replaced, or a new one that never opened
         if (!opened) { log("New connection failed, retrying..."); scheduleReconnect(); }
         return;
@@ -635,12 +773,13 @@ async function connect() {
   }
 }
 
-// Watchdog: if nothing has been heard for 3 minutes the connection may be dead without saying so; start a fresh one.
+// Belt and braces: the pings above catch a dead line within seconds. If nothing at all has come through for
+// 15 minutes, open a fresh connection anyway (the old one stays open until the new one is ready).
 every(() => {
-  if (!ws || Date.now() - lastActivity < 180000) return;
-  log("No activity for 3 minutes, refreshing the connection...");
+  if (!ws || Date.now() - lastActivity < 900000) return;
+  log("Nothing heard for 15 minutes, refreshing the connection...");
   lastActivity = Date.now();
-  connect(); // the old connection stays open until the new one is ready
+  connect();
 }, 30000);
 
 // Supervisor: runs the bot as a child process and restarts it within 2 seconds if it ever exits for any reason.
@@ -675,4 +814,4 @@ if (require.main === module) {
     supervise();
   }
 }
-module.exports = { claim, control, onMessage, state, arm, disarm, slack, calibrate, pickReplyCount, config }; // for tests
+module.exports = { claim, control, onMessage, onSocketMessage, openSocket, state, arm, disarm, slack, calibrate, pickReplyCount, config }; // for tests
